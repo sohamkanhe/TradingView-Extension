@@ -1,13 +1,36 @@
-// TV Strategy Trades Exporter - content.js (v6: Mac Retina & Scaling Fix)
+// TV Strategy Trades Exporter - content.js (v8: Ascending Chronological Fix)
 
 let capturedTrades = new Map();
+
+// --- 0. ON/OFF toggle state ---
+let extensionEnabled = true;
+
+chrome.storage.local.get('enabled', (data) => {
+    extensionEnabled = data.enabled !== undefined ? data.enabled : true;
+    updateButtonState();
+});
+
+chrome.runtime.onMessage.addListener((msg) => {
+    if (msg.type === 'TV_EXPORTER_TOGGLE') {
+        extensionEnabled = msg.enabled;
+        updateButtonState();
+    }
+});
+
+function updateButtonState() {
+    const btn = document.getElementById('tv-excel-export-btn');
+    if (!btn) return;
+    btn.style.opacity = extensionEnabled ? '1' : '0.4';
+    btn.innerText = extensionEnabled ? '📥 Manual Excel Backup' : '⏸️ Exporter OFF';
+}
 
 // --- 1. Floating export button + counter ---
 function injectExportButton() {
     if (document.getElementById('tv-excel-export-btn')) return;
+    
     const btn = document.createElement('button');
     btn.id = 'tv-excel-export-btn';
-    btn.innerText = '📥 Export Trades to Excel';
+    btn.innerText = '📥 Manual Excel Backup';
     Object.assign(btn.style, {
         position: 'fixed', bottom: '40px', right: '20px', zIndex: '99999',
         padding: '12px 18px', backgroundColor: '#2962ff', color: '#ffffff',
@@ -27,6 +50,8 @@ function injectExportButton() {
         borderRadius: '4px', fontSize: '12px'
     });
     document.body.appendChild(counter);
+
+    updateButtonState();
 }
 
 function updateCounter() {
@@ -75,10 +100,10 @@ function findHeaderColumns(items) {
         tradeNumber: /trade number/i,
         type: /^type$/i,
         date: /date and time/i,
-        price: /price/i,  // Relaxed regex for safety
-        size: /size/i,    // Relaxed regex for safety
+        price: /price/i,
+        size: /size/i,
         netPnl: /net pnl/i,
-        returnPct: /return/i // Relaxed regex for safety
+        returnPct: /return/i
     };
     const headerX = {};
     items.forEach(it => {
@@ -98,7 +123,6 @@ function nearestColumn(cx, headerX) {
         if (d < bestDist) { bestDist = d; best = key; }
     }
     
-    // Calculate the maximum gap between columns to determine screen scale dynamically
     const xs = Object.values(headerX).sort((a, b) => a - b);
     let maxGap = 0;
     for (let i = 1; i < xs.length; i++) {
@@ -106,11 +130,7 @@ function nearestColumn(cx, headerX) {
         if (gap > maxGap) maxGap = gap;
     }
     
-    // Baseline safety for high-res Retina displays
     if (maxGap < 200) maxGap = 200; 
-
-    // Forgiving threshold: Allows text to drift significantly (up to 80% of max column width)
-    // without dropping the value. Essential for left-aligned headers vs right-aligned numbers.
     if (bestDist > (maxGap * 0.8)) return null; 
     
     return best;
@@ -118,6 +138,8 @@ function nearestColumn(cx, headerX) {
 
 // --- 5. Main scrape ---
 function scrapeTradeTable() {
+    if (!extensionEnabled) return;
+
     const container = findTradesContainer();
     if (!container) return;
 
@@ -178,8 +200,18 @@ function scrapeTradeTable() {
         }
     });
 
-    blocks.forEach(b => {
-        b.typeItems.sort((a, c) => a.y - c.y);
+    // FIX 1: Process the blocks in REVERSE order (Bottom of screen to Top of screen)
+    // This ensures that the oldest visible trade (e.g., 1629) is sent to Python first,
+    // so that the CSV file builds in perfectly ascending chronological order.
+    blocks.slice().reverse().forEach(b => {
+        
+        // FIX 2: Ensure 'Entry' is processed and sent to Python before 'Exit' for the same trade ID.
+        b.typeItems.sort((a, c) => {
+            if (a.text === 'Entry' && c.text === 'Exit') return -1;
+            if (a.text === 'Exit' && c.text === 'Entry') return 1;
+            return a.y - c.y; // fallback
+        });
+
         b.typeItems.forEach(typeIt => {
             const nearest = (list) => {
                 let best = null, bestDist = Infinity;
@@ -187,10 +219,9 @@ function scrapeTradeTable() {
                     const d = Math.abs(li.cy - typeIt.cy);
                     if (d < bestDist) { bestDist = d; best = li; }
                 });
-                // Significantly increased Y-threshold (40 to 90) to ensure Prices/Dates aren't skipped
-                // when large fonts push the line height apart on Mac monitors.
                 return (best && bestDist < 90) ? best.text : 'N/A';
             };
+            
             const datetime = nearest(b.dateItems);
             const priceRaw = nearest(b.priceItems);
             const price = priceRaw === 'N/A' ? 'N/A' : priceRaw.replace(/,/g, '');
@@ -210,16 +241,31 @@ function scrapeTradeTable() {
                 returnPct: b.returnPct || (existing && existing.returnPct) || 'N/A'
             };
             
+            // --- AUTOMATED PYTHON WEBHOOK LOGIC ---
             if (!existing || (existing.datetime === 'N/A' || existing.price === 'N/A')) {
                 capturedTrades.set(key, candidate);
+                
+                if (candidate.datetime !== 'N/A' && candidate.price !== 'N/A') {
+                    sendToPython(candidate);
+                }
+
             } else {
-                capturedTrades.set(key, {
+                const isNewlyComplete = (existing.datetime === 'N/A' && candidate.datetime !== 'N/A') || 
+                                        (existing.price === 'N/A' && candidate.price !== 'N/A');
+
+                const updatedTrade = {
                     ...existing,
                     action: candidate.action !== 'N/A' ? candidate.action : existing.action,
                     size: candidate.size !== 'N/A' ? candidate.size : existing.size,
                     netPnl: candidate.netPnl !== 'N/A' ? candidate.netPnl : existing.netPnl,
                     returnPct: candidate.returnPct !== 'N/A' ? candidate.returnPct : existing.returnPct
-                });
+                };
+                
+                capturedTrades.set(key, updatedTrade);
+
+                if (isNewlyComplete) {
+                    sendToPython(updatedTrade);
+                }
             }
         });
     });
@@ -227,20 +273,35 @@ function scrapeTradeTable() {
     updateCounter();
 }
 
-// --- 6. Export to CSV ---
+// --- 5.5 Send data to Python ---
+function sendToPython(tradeData) {
+    fetch('http://127.0.0.1:5000/webhook', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(tradeData)
+    }).catch(err => {
+        if(!window.warnedAboutPython) {
+            console.warn("Could not connect to Python server. Is server.py running?");
+            window.warnedAboutPython = true;
+        }
+    });
+}
+
+// --- 6. Manual Export to CSV Backup ---
 function exportToCSV() {
     if (capturedTrades.size === 0) {
-        alert("No trades captured yet. Scroll slowly through the 'List of trades' tab so the script can read every row, then click Export again.");
+        alert("No trades captured yet. Scroll down the 'List of trades' tab first.");
         return;
     }
     const headers = ['Trade ID', 'Action', 'Type', 'Date/Time', 'Price', 'Contracts', 'Net PnL', 'Return'];
     let csvContent = headers.join(',') + '\n';
 
+    // FIX 3: Also updated the manual download button to export in perfectly Ascending order
     const sortedTrades = Array.from(capturedTrades.values()).sort((a, b) => {
         const idA = parseInt(a.id, 10), idB = parseInt(b.id, 10);
-        if (idA !== idB) return idB - idA;
-        if (a.type === 'Exit' && b.type === 'Entry') return -1;
-        if (a.type === 'Entry' && b.type === 'Exit') return 1;
+        if (idA !== idB) return idA - idB; // Sort Smallest ID to Largest ID
+        if (a.type === 'Entry' && b.type === 'Exit') return -1; // Sort Entry before Exit
+        if (a.type === 'Exit' && b.type === 'Entry') return 1;
         return 0;
     });
 
