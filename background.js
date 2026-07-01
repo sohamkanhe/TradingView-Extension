@@ -1,13 +1,21 @@
+chrome.runtime.onInstalled.addListener(() => {
+    chrome.storage.local.set({ isScraperOn: true });
+    chrome.action.setBadgeText({ text: 'ON' });
+    chrome.action.setBadgeBackgroundColor({ color: '#2962ff' });
+});
+
 chrome.action.onClicked.addListener(async (tab) => {
-    const { enabled = true } = await chrome.storage.local.get('enabled');
-    const newState = !enabled;
-    await chrome.storage.local.set({ enabled: newState });
+    const data = await chrome.storage.local.get(['isScraperOn']);
+    let newState = !data.isScraperOn;
 
-    if (tab.id) {
-        chrome.tabs.sendMessage(tab.id, { type: 'TV_EXPORTER_TOGGLE', enabled: newState }).catch(() => {});
+    await chrome.storage.local.set({ isScraperOn: newState });
+    chrome.action.setBadgeText({ text: newState ? 'ON' : 'OFF' });
+    chrome.action.setBadgeBackgroundColor({ color: newState ? '#2962ff' : '#F44336' });
+
+    // Force the message into whatever tab is currently active
+    if (tab && tab.id) {
+        chrome.tabs.sendMessage(tab.id, { command: "toggle", state: newState }).catch(() => {
+            console.log("Tab wasn't ready to receive the message.");
+        });
     }
-
-    // Simple visual feedback via the badge
-    chrome.action.setBadgeText({ text: newState ? 'ON' : 'OFF', tabId: tab.id });
-    chrome.action.setBadgeBackgroundColor({ color: newState ? '#2e7d32' : '#b00020', tabId: tab.id });
 });

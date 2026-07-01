@@ -1,27 +1,54 @@
-// TV Strategy Trades Exporter - content.js (v8: Ascending Chronological Fix)
+// TV Strategy Trades Exporter - content.js (v11: The Memory Reset)
 
 let capturedTrades = new Map();
+let isScraperOn = false; 
+let scrapeInterval = null;
+let buttonInterval = null;
 
-// --- 0. ON/OFF toggle state ---
-let extensionEnabled = true;
-
-chrome.storage.local.get('enabled', (data) => {
-    extensionEnabled = data.enabled !== undefined ? data.enabled : true;
-    updateButtonState();
+// --- 0. Extension ON/OFF State Management ---
+chrome.storage.local.get(['isScraperOn'], (data) => {
+    isScraperOn = data.isScraperOn !== undefined ? data.isScraperOn : true;
+    if (isScraperOn) startScraper();
 });
 
-chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type === 'TV_EXPORTER_TOGGLE') {
-        extensionEnabled = msg.enabled;
-        updateButtonState();
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.command === "toggle") {
+        isScraperOn = request.state;
+        if (isScraperOn) {
+            startScraper();
+        } else {
+            stopScraper();
+        }
     }
 });
 
-function updateButtonState() {
+function startScraper() {
+    if (scrapeInterval) return; // Prevent duplicate loops
+    
+    // Inject UI and start scanning
+    injectExportButton();
+    scrapeInterval = setInterval(scrapeTradeTable, 1000);
+    buttonInterval = setInterval(injectExportButton, 3000);
+    console.log("🟢 TV Scraper STARTED");
+}
+
+function stopScraper() {
+    // 1. Assassinate the memory loops
+    clearInterval(scrapeInterval);
+    clearInterval(buttonInterval);
+    scrapeInterval = null;
+    buttonInterval = null;
+
+    // 2. CLEAR THE MEMORY completely so stale data is wiped
+    capturedTrades.clear();
+
+    // 3. Physically delete the buttons from the DOM
     const btn = document.getElementById('tv-excel-export-btn');
-    if (!btn) return;
-    btn.style.opacity = extensionEnabled ? '1' : '0.4';
-    btn.innerText = extensionEnabled ? '📥 Manual Excel Backup' : '⏸️ Exporter OFF';
+    const count = document.getElementById('tv-excel-export-count');
+    if (btn) btn.remove();
+    if (count) count.remove();
+    
+    console.log("🔴 TV Scraper KILLED & Memory Cleared");
 }
 
 // --- 1. Floating export button + counter ---
@@ -50,8 +77,9 @@ function injectExportButton() {
         borderRadius: '4px', fontSize: '12px'
     });
     document.body.appendChild(counter);
-
-    updateButtonState();
+    
+    // Ensure counter displays 0 immediately upon startup
+    updateCounter();
 }
 
 function updateCounter() {
@@ -138,8 +166,6 @@ function nearestColumn(cx, headerX) {
 
 // --- 5. Main scrape ---
 function scrapeTradeTable() {
-    if (!extensionEnabled) return;
-
     const container = findTradesContainer();
     if (!container) return;
 
@@ -200,16 +226,11 @@ function scrapeTradeTable() {
         }
     });
 
-    // FIX 1: Process the blocks in REVERSE order (Bottom of screen to Top of screen)
-    // This ensures that the oldest visible trade (e.g., 1629) is sent to Python first,
-    // so that the CSV file builds in perfectly ascending chronological order.
     blocks.slice().reverse().forEach(b => {
-        
-        // FIX 2: Ensure 'Entry' is processed and sent to Python before 'Exit' for the same trade ID.
         b.typeItems.sort((a, c) => {
             if (a.text === 'Entry' && c.text === 'Exit') return -1;
             if (a.text === 'Exit' && c.text === 'Entry') return 1;
-            return a.y - c.y; // fallback
+            return a.y - c.y;
         });
 
         b.typeItems.forEach(typeIt => {
@@ -241,14 +262,11 @@ function scrapeTradeTable() {
                 returnPct: b.returnPct || (existing && existing.returnPct) || 'N/A'
             };
             
-            // --- AUTOMATED PYTHON WEBHOOK LOGIC ---
             if (!existing || (existing.datetime === 'N/A' || existing.price === 'N/A')) {
                 capturedTrades.set(key, candidate);
-                
                 if (candidate.datetime !== 'N/A' && candidate.price !== 'N/A') {
                     sendToPython(candidate);
                 }
-
             } else {
                 const isNewlyComplete = (existing.datetime === 'N/A' && candidate.datetime !== 'N/A') || 
                                         (existing.price === 'N/A' && candidate.price !== 'N/A');
@@ -262,7 +280,6 @@ function scrapeTradeTable() {
                 };
                 
                 capturedTrades.set(key, updatedTrade);
-
                 if (isNewlyComplete) {
                     sendToPython(updatedTrade);
                 }
@@ -296,11 +313,10 @@ function exportToCSV() {
     const headers = ['Trade ID', 'Action', 'Type', 'Date/Time', 'Price', 'Contracts', 'Net PnL', 'Return'];
     let csvContent = headers.join(',') + '\n';
 
-    // FIX 3: Also updated the manual download button to export in perfectly Ascending order
     const sortedTrades = Array.from(capturedTrades.values()).sort((a, b) => {
         const idA = parseInt(a.id, 10), idB = parseInt(b.id, 10);
-        if (idA !== idB) return idA - idB; // Sort Smallest ID to Largest ID
-        if (a.type === 'Entry' && b.type === 'Exit') return -1; // Sort Entry before Exit
+        if (idA !== idB) return idA - idB;
+        if (a.type === 'Entry' && b.type === 'Exit') return -1;
         if (a.type === 'Exit' && b.type === 'Entry') return 1;
         return 0;
     });
@@ -322,8 +338,3 @@ function exportToCSV() {
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
 }
-
-// --- 7. Init ---
-injectExportButton();
-setInterval(scrapeTradeTable, 1000);
-setInterval(injectExportButton, 3000);
