@@ -1,0 +1,268 @@
+// TV Strategy Trades Exporter - content.js (v6: Mac Retina & Scaling Fix)
+
+let capturedTrades = new Map();
+
+// --- 1. Floating export button + counter ---
+function injectExportButton() {
+    if (document.getElementById('tv-excel-export-btn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'tv-excel-export-btn';
+    btn.innerText = '📥 Export Trades to Excel';
+    Object.assign(btn.style, {
+        position: 'fixed', bottom: '40px', right: '20px', zIndex: '99999',
+        padding: '12px 18px', backgroundColor: '#2962ff', color: '#ffffff',
+        border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold',
+        fontSize: '14px', boxShadow: '0 4px 12px rgba(0,0,0,0.15)', transition: 'background-color 0.2s'
+    });
+    btn.addEventListener('mouseover', () => btn.style.backgroundColor = '#1e4bd0');
+    btn.addEventListener('mouseout', () => btn.style.backgroundColor = '#2962ff');
+    btn.addEventListener('click', exportToCSV);
+    document.body.appendChild(btn);
+
+    const counter = document.createElement('div');
+    counter.id = 'tv-excel-export-count';
+    Object.assign(counter.style, {
+        position: 'fixed', bottom: '85px', right: '20px', zIndex: '99999',
+        padding: '4px 10px', backgroundColor: 'rgba(0,0,0,0.7)', color: '#fff',
+        borderRadius: '4px', fontSize: '12px'
+    });
+    document.body.appendChild(counter);
+}
+
+function updateCounter() {
+    const counter = document.getElementById('tv-excel-export-count');
+    if (counter) counter.innerText = `Captured rows: ${capturedTrades.size}`;
+}
+
+// --- 2. Find the "List of trades" container ---
+function findTradesContainer() {
+    const all = document.querySelectorAll('div, span, h1, h2, h3, h4, label');
+    for (const el of all) {
+        const ownText = Array.from(el.childNodes)
+            .filter(n => n.nodeType === Node.TEXT_NODE)
+            .map(n => n.textContent.trim()).join('');
+        if (ownText === 'List of trades' || el.textContent.trim() === 'List of trades') {
+            let node = el.parentElement;
+            for (let i = 0; i < 8 && node; i++) {
+                if (node.scrollHeight > node.clientHeight + 50) return node;
+                node = node.parentElement;
+            }
+        }
+    }
+    const blocks = Array.from(document.querySelectorAll('div')).filter(el => {
+        const t = el.textContent;
+        return t.includes('Entry') && t.includes('Exit') && t.length < 200000;
+    });
+    if (blocks.length > 0) {
+        blocks.sort((a, b) => b.querySelectorAll('*').length - a.querySelectorAll('*').length);
+        return blocks.find(el => el.scrollHeight > el.clientHeight + 20) || blocks[blocks.length - 1];
+    }
+    return null;
+}
+
+// --- 3. Collect leaf text items with their geometry ---
+function collectItems(container) {
+    const candidates = Array.from(container.querySelectorAll('*')).filter(el => el.children.length === 0);
+    return candidates.map(el => {
+        const r = el.getBoundingClientRect();
+        return { text: el.textContent.trim(), x: r.left, y: r.top, cx: r.left + r.width / 2, cy: r.top + r.height / 2, w: r.width, h: r.height };
+    }).filter(it => it.text.length > 0 && it.w > 0 && it.h > 0);
+}
+
+// --- 4. Locate header column x-positions ---
+function findHeaderColumns(items) {
+    const patterns = {
+        tradeNumber: /trade number/i,
+        type: /^type$/i,
+        date: /date and time/i,
+        price: /price/i,  // Relaxed regex for safety
+        size: /size/i,    // Relaxed regex for safety
+        netPnl: /net pnl/i,
+        returnPct: /return/i // Relaxed regex for safety
+    };
+    const headerX = {};
+    items.forEach(it => {
+        for (const key in patterns) {
+            if (!(key in headerX) && patterns[key].test(it.text)) {
+                headerX[key] = it.cx;
+            }
+        }
+    });
+    return headerX;
+}
+
+function nearestColumn(cx, headerX) {
+    let best = null, bestDist = Infinity;
+    for (const key in headerX) {
+        const d = Math.abs(cx - headerX[key]);
+        if (d < bestDist) { bestDist = d; best = key; }
+    }
+    
+    // Calculate the maximum gap between columns to determine screen scale dynamically
+    const xs = Object.values(headerX).sort((a, b) => a - b);
+    let maxGap = 0;
+    for (let i = 1; i < xs.length; i++) {
+        const gap = xs[i] - xs[i - 1];
+        if (gap > maxGap) maxGap = gap;
+    }
+    
+    // Baseline safety for high-res Retina displays
+    if (maxGap < 200) maxGap = 200; 
+
+    // Forgiving threshold: Allows text to drift significantly (up to 80% of max column width)
+    // without dropping the value. Essential for left-aligned headers vs right-aligned numbers.
+    if (bestDist > (maxGap * 0.8)) return null; 
+    
+    return best;
+}
+
+// --- 5. Main scrape ---
+function scrapeTradeTable() {
+    const container = findTradesContainer();
+    if (!container) return;
+
+    const items = collectItems(container);
+    const headerX = findHeaderColumns(items);
+
+    if (!headerX.type || !headerX.date || !headerX.price) return;
+
+    const tradeNumX = headerX.tradeNumber != null ? headerX.tradeNumber : Math.min(...Object.values(headerX)) - 80;
+
+    const blockMarkers = items
+        .filter(it => /^\d+$/.test(it.text) && Math.abs(it.cx - tradeNumX) < 60)
+        .sort((a, b) => a.y - b.y);
+
+    if (blockMarkers.length === 0) return;
+
+    const blocks = blockMarkers.map((m, i) => {
+        const yStart = i > 0 ? (blockMarkers[i - 1].y + m.y) / 2 : m.y - 80;
+        const yEnd = (i + 1 < blockMarkers.length) ? (m.y + blockMarkers[i + 1].y) / 2 : m.y + 80;
+        
+        return { id: m.text, yStart, yEnd, action: null, typeItems: [], dateItems: [], priceItems: [], size: null, netPnl: null, returnPct: null };
+    });
+
+    function blockFor(y) {
+        return blocks.find(b => y >= b.yStart && y < b.yEnd);
+    }
+
+    items.forEach(it => {
+        if (Object.values(headerX).some(hx => Math.abs(it.cx - hx) < 5) &&
+            /trade number|^type$|date and time|^price$|^size$|net pnl|^return$/i.test(it.text)) {
+            return;
+        }
+        if (/^\d+$/.test(it.text) && Math.abs(it.cx - tradeNumX) < 60) return;
+
+        const b = blockFor(it.y);
+        if (!b) return;
+
+        if (/^(long|short)$/i.test(it.text) && Math.abs(it.cx - tradeNumX) < 80) {
+            b.action = it.text;
+            return;
+        }
+
+        const col = nearestColumn(it.cx, headerX);
+        if (!col) return;
+
+        if (col === 'type' && /^(Entry|Exit)$/i.test(it.text)) {
+            b.typeItems.push(it);
+        } else if (col === 'date') {
+            b.dateItems.push(it);
+        } else if (col === 'price') {
+            b.priceItems.push(it);
+        } else if (col === 'size') {
+            if (/^[\d.,]+\s*(M|K)?$/i.test(it.text)) b.size = b.size || it.text.replace(/\s+/g, '');
+        } else if (col === 'netPnl') {
+            if (/^[+\-−]?[\d.,]+$/.test(it.text)) b.netPnl = b.netPnl || it.text.replace('−', '-');
+        } else if (col === 'returnPct') {
+            if (/%$/.test(it.text)) b.returnPct = b.returnPct || it.text.replace('−', '-');
+        }
+    });
+
+    blocks.forEach(b => {
+        b.typeItems.sort((a, c) => a.y - c.y);
+        b.typeItems.forEach(typeIt => {
+            const nearest = (list) => {
+                let best = null, bestDist = Infinity;
+                list.forEach(li => {
+                    const d = Math.abs(li.cy - typeIt.cy);
+                    if (d < bestDist) { bestDist = d; best = li; }
+                });
+                // Significantly increased Y-threshold (40 to 90) to ensure Prices/Dates aren't skipped
+                // when large fonts push the line height apart on Mac monitors.
+                return (best && bestDist < 90) ? best.text : 'N/A';
+            };
+            const datetime = nearest(b.dateItems);
+            const priceRaw = nearest(b.priceItems);
+            const price = priceRaw === 'N/A' ? 'N/A' : priceRaw.replace(/,/g, '');
+
+            if (datetime === 'N/A' && price === 'N/A') return;
+
+            const key = `${b.id}-${typeIt.text}`;
+            const existing = capturedTrades.get(key);
+            const candidate = {
+                id: b.id,
+                action: b.action || (existing && existing.action) || 'N/A',
+                type: typeIt.text,
+                datetime,
+                price,
+                size: b.size || (existing && existing.size) || 'N/A',
+                netPnl: b.netPnl || (existing && existing.netPnl) || 'N/A',
+                returnPct: b.returnPct || (existing && existing.returnPct) || 'N/A'
+            };
+            
+            if (!existing || (existing.datetime === 'N/A' || existing.price === 'N/A')) {
+                capturedTrades.set(key, candidate);
+            } else {
+                capturedTrades.set(key, {
+                    ...existing,
+                    action: candidate.action !== 'N/A' ? candidate.action : existing.action,
+                    size: candidate.size !== 'N/A' ? candidate.size : existing.size,
+                    netPnl: candidate.netPnl !== 'N/A' ? candidate.netPnl : existing.netPnl,
+                    returnPct: candidate.returnPct !== 'N/A' ? candidate.returnPct : existing.returnPct
+                });
+            }
+        });
+    });
+
+    updateCounter();
+}
+
+// --- 6. Export to CSV ---
+function exportToCSV() {
+    if (capturedTrades.size === 0) {
+        alert("No trades captured yet. Scroll slowly through the 'List of trades' tab so the script can read every row, then click Export again.");
+        return;
+    }
+    const headers = ['Trade ID', 'Action', 'Type', 'Date/Time', 'Price', 'Contracts', 'Net PnL', 'Return'];
+    let csvContent = headers.join(',') + '\n';
+
+    const sortedTrades = Array.from(capturedTrades.values()).sort((a, b) => {
+        const idA = parseInt(a.id, 10), idB = parseInt(b.id, 10);
+        if (idA !== idB) return idB - idA;
+        if (a.type === 'Exit' && b.type === 'Entry') return -1;
+        if (a.type === 'Entry' && b.type === 'Exit') return 1;
+        return 0;
+    });
+
+    const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
+    sortedTrades.forEach(t => {
+        csvContent += [t.id, t.action, t.type, t.datetime, t.price, t.size, t.netPnl, t.returnPct]
+            .map(esc).join(',') + '\n';
+    });
+
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `TV_Strategy_Trades_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+}
+
+// --- 7. Init ---
+injectExportButton();
+setInterval(scrapeTradeTable, 1000);
+setInterval(injectExportButton, 3000);
