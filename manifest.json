@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "TV Strategy Trades Exporter",
-  "version": "1.2",
-  "description": "Reads the Strategy Tester trade list and exports it to an Excel CSV sheet.",
+  "version": "1.3",
   "permissions": ["storage"],
   "host_permissions": [
-    "https://*.tradingview.com/*"
+    "https://*.tradingview.com/*",
+    "http://127.0.0.1:5001/*"
   ],
   "action": {
     "default_title": "Toggle TV Scraper"

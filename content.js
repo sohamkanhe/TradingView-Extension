@@ -290,18 +290,23 @@ function scrapeTradeTable() {
     updateCounter();
 }
 
-// --- 5.5 Send data to Python ---
+// --- 5.5 Send data to Python (sequential queue — preserves order) ---
+let sendQueue = Promise.resolve();
+
 function sendToPython(tradeData) {
-    fetch('http://127.0.0.1:5000/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(tradeData)
-    }).catch(err => {
-        if(!window.warnedAboutPython) {
-            console.warn("Could not connect to Python server. Is server.py running?");
-            window.warnedAboutPython = true;
-        }
-    });
+    sendQueue = sendQueue.then(() =>
+        fetch('http://127.0.0.1:5001/webhook', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(tradeData)
+        }).catch(err => {
+            if (!window.warnedAboutPython) {
+                console.warn("Could not connect to Python server. Is server.py running?");
+                window.warnedAboutPython = true;
+            }
+        })
+    );
+    return sendQueue;
 }
 
 // --- 6. Manual Export to CSV Backup ---
