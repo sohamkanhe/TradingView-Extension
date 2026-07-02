@@ -1,4 +1,4 @@
-// TV Strategy Trades Exporter - content.js (v11: The Memory Reset)
+// TV Strategy Trades Exporter - content.js (v11: Expanded Columns + Invisible % Fix)
 
 let capturedTrades = new Map();
 let isScraperOn = false; 
@@ -23,9 +23,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 function startScraper() {
-    if (scrapeInterval) return; // Prevent duplicate loops
+    if (scrapeInterval) return;
     
-    // Inject UI and start scanning
     injectExportButton();
     scrapeInterval = setInterval(scrapeTradeTable, 1000);
     buttonInterval = setInterval(injectExportButton, 3000);
@@ -33,16 +32,13 @@ function startScraper() {
 }
 
 function stopScraper() {
-    // 1. Assassinate the memory loops
     clearInterval(scrapeInterval);
     clearInterval(buttonInterval);
     scrapeInterval = null;
     buttonInterval = null;
 
-    // 2. CLEAR THE MEMORY completely so stale data is wiped
     capturedTrades.clear();
 
-    // 3. Physically delete the buttons from the DOM
     const btn = document.getElementById('tv-excel-export-btn');
     const count = document.getElementById('tv-excel-export-count');
     if (btn) btn.remove();
@@ -78,7 +74,6 @@ function injectExportButton() {
     });
     document.body.appendChild(counter);
     
-    // Ensure counter displays 0 immediately upon startup
     updateCounter();
 }
 
@@ -118,7 +113,9 @@ function collectItems(container) {
     const candidates = Array.from(container.querySelectorAll('*')).filter(el => el.children.length === 0);
     return candidates.map(el => {
         const r = el.getBoundingClientRect();
-        return { text: el.textContent.trim(), x: r.left, y: r.top, cx: r.left + r.width / 2, cy: r.top + r.height / 2, w: r.width, h: r.height };
+        // Replace line breaks and weird minus signs with standard spaces/hyphens so Excel shows them on one line
+        let cleanText = el.textContent.replace(/\s+/g, ' ').replace(/−/g, '-').trim();
+        return { text: cleanText, x: r.left, y: r.top, cx: r.left + r.width / 2, cy: r.top + r.height / 2, w: r.width, h: r.height };
     }).filter(it => it.text.length > 0 && it.w > 0 && it.h > 0);
 }
 
@@ -128,10 +125,15 @@ function findHeaderColumns(items) {
         tradeNumber: /trade number/i,
         type: /^type$/i,
         date: /date and time/i,
+        signal: /^signal$/i,
         price: /price/i,
         size: /size/i,
         netPnl: /net pnl/i,
-        returnPct: /return/i
+        returnPct: /return/i,
+        favExcursion: /favorable/i,
+        advExcursion: /adverse/i,
+        cumulativePnl: /cumulative/i,
+        duration: /duration/i
     };
     const headerX = {};
     items.forEach(it => {
@@ -183,10 +185,14 @@ function scrapeTradeTable() {
     if (blockMarkers.length === 0) return;
 
     const blocks = blockMarkers.map((m, i) => {
-        const yStart = i > 0 ? (blockMarkers[i - 1].y + m.y) / 2 : m.y - 80;
-        const yEnd = (i + 1 < blockMarkers.length) ? (m.y + blockMarkers[i + 1].y) / 2 : m.y + 80;
+        // Expanded vertical search box from 80 to 120 so no percentages get clipped
+        const yStart = i > 0 ? (blockMarkers[i - 1].y + m.y) / 2 : m.y - 120;
+        const yEnd = (i + 1 < blockMarkers.length) ? (m.y + blockMarkers[i + 1].y) / 2 : m.y + 120;
         
-        return { id: m.text, yStart, yEnd, action: null, typeItems: [], dateItems: [], priceItems: [], size: null, netPnl: null, returnPct: null };
+        return { 
+            id: m.text, yStart, yEnd, action: null, typeItems: [], signalItems: [], dateItems: [], priceItems: [], 
+            size: null, netPnl: null, returnPct: null, favExcursion: null, advExcursion: null, cumulativePnl: null, duration: null 
+        };
     });
 
     function blockFor(y) {
@@ -195,7 +201,7 @@ function scrapeTradeTable() {
 
     items.forEach(it => {
         if (Object.values(headerX).some(hx => Math.abs(it.cx - hx) < 5) &&
-            /trade number|^type$|date and time|^price$|^size$|net pnl|^return$/i.test(it.text)) {
+            /trade number|^type$|date and time|^signal$|^price$|^size$|net pnl|^return$|favorable|adverse|cumulative|duration/i.test(it.text)) {
             return;
         }
         if (/^\d+$/.test(it.text) && Math.abs(it.cx - tradeNumX) < 60) return;
@@ -213,6 +219,8 @@ function scrapeTradeTable() {
 
         if (col === 'type' && /^(Entry|Exit)$/i.test(it.text)) {
             b.typeItems.push(it);
+        } else if (col === 'signal') {
+            b.signalItems.push(it);
         } else if (col === 'date') {
             b.dateItems.push(it);
         } else if (col === 'price') {
@@ -220,9 +228,18 @@ function scrapeTradeTable() {
         } else if (col === 'size') {
             if (/^[\d.,]+\s*(M|K)?$/i.test(it.text)) b.size = b.size || it.text.replace(/\s+/g, '');
         } else if (col === 'netPnl') {
-            if (/^[+\-−]?[\d.,]+$/.test(it.text)) b.netPnl = b.netPnl || it.text.replace('−', '-');
+            if (/^[+\-]?[\d.,]+$/.test(it.text)) b.netPnl = b.netPnl || it.text;
         } else if (col === 'returnPct') {
-            if (/%$/.test(it.text)) b.returnPct = b.returnPct || it.text.replace('−', '-');
+            if (/%$/.test(it.text)) b.returnPct = b.returnPct || it.text;
+        } else if (col === 'favExcursion') {
+            // Appends USD and % to the same line if they are separate
+            b.favExcursion = b.favExcursion === null ? it.text : b.favExcursion + ' ' + it.text;
+        } else if (col === 'advExcursion') {
+            b.advExcursion = b.advExcursion === null ? it.text : b.advExcursion + ' ' + it.text;
+        } else if (col === 'cumulativePnl') {
+            b.cumulativePnl = b.cumulativePnl === null ? it.text : b.cumulativePnl + ' ' + it.text;
+        } else if (col === 'duration') {
+            b.duration = b.duration || it.text;
         }
     });
 
@@ -246,6 +263,7 @@ function scrapeTradeTable() {
             const datetime = nearest(b.dateItems);
             const priceRaw = nearest(b.priceItems);
             const price = priceRaw === 'N/A' ? 'N/A' : priceRaw.replace(/,/g, '');
+            const signalText = nearest(b.signalItems);
 
             if (datetime === 'N/A' && price === 'N/A') return;
 
@@ -256,10 +274,15 @@ function scrapeTradeTable() {
                 action: b.action || (existing && existing.action) || 'N/A',
                 type: typeIt.text,
                 datetime,
+                signal: signalText,
                 price,
                 size: b.size || (existing && existing.size) || 'N/A',
                 netPnl: b.netPnl || (existing && existing.netPnl) || 'N/A',
-                returnPct: b.returnPct || (existing && existing.returnPct) || 'N/A'
+                returnPct: b.returnPct || (existing && existing.returnPct) || 'N/A',
+                favExcursion: b.favExcursion || (existing && existing.favExcursion) || 'N/A',
+                advExcursion: b.advExcursion || (existing && existing.advExcursion) || 'N/A',
+                cumulativePnl: b.cumulativePnl || (existing && existing.cumulativePnl) || 'N/A',
+                duration: b.duration || (existing && existing.duration) || 'N/A'
             };
             
             if (!existing || (existing.datetime === 'N/A' || existing.price === 'N/A')) {
@@ -274,9 +297,14 @@ function scrapeTradeTable() {
                 const updatedTrade = {
                     ...existing,
                     action: candidate.action !== 'N/A' ? candidate.action : existing.action,
+                    signal: candidate.signal !== 'N/A' ? candidate.signal : existing.signal,
                     size: candidate.size !== 'N/A' ? candidate.size : existing.size,
                     netPnl: candidate.netPnl !== 'N/A' ? candidate.netPnl : existing.netPnl,
-                    returnPct: candidate.returnPct !== 'N/A' ? candidate.returnPct : existing.returnPct
+                    returnPct: candidate.returnPct !== 'N/A' ? candidate.returnPct : existing.returnPct,
+                    favExcursion: candidate.favExcursion !== 'N/A' ? candidate.favExcursion : existing.favExcursion,
+                    advExcursion: candidate.advExcursion !== 'N/A' ? candidate.advExcursion : existing.advExcursion,
+                    cumulativePnl: candidate.cumulativePnl !== 'N/A' ? candidate.cumulativePnl : existing.cumulativePnl,
+                    duration: candidate.duration !== 'N/A' ? candidate.duration : existing.duration
                 };
                 
                 capturedTrades.set(key, updatedTrade);
@@ -315,7 +343,7 @@ function exportToCSV() {
         alert("No trades captured yet. Scroll down the 'List of trades' tab first.");
         return;
     }
-    const headers = ['Trade ID', 'Action', 'Type', 'Date/Time', 'Price', 'Contracts', 'Net PnL', 'Return'];
+    const headers = ['Trade ID', 'Action', 'Type', 'Date/Time', 'Signal', 'Price', 'Contracts', 'Net PnL', 'Return', 'Favorable Excursion', 'Adverse Excursion', 'Cumulative PnL', 'Duration (bars)'];
     let csvContent = headers.join(',') + '\n';
 
     const sortedTrades = Array.from(capturedTrades.values()).sort((a, b) => {
@@ -328,7 +356,7 @@ function exportToCSV() {
 
     const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
     sortedTrades.forEach(t => {
-        csvContent += [t.id, t.action, t.type, t.datetime, t.price, t.size, t.netPnl, t.returnPct]
+        csvContent += [t.id, t.action, t.type, t.datetime, t.signal, t.price, t.size, t.netPnl, t.returnPct, t.favExcursion, t.advExcursion, t.cumulativePnl, t.duration]
             .map(esc).join(',') + '\n';
     });
 
